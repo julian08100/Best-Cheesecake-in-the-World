@@ -935,7 +935,7 @@ function openModal(id) {
       <div class="modal-venue">${esc(c.venue ?? c.name)}</div>
       <div class="modal-location">${c.countryFlag} ${esc(c.city)}, ${esc(c.country)}</div>
       ${c.address && c.address !== c.country ? `<div class="modal-address">${esc(c.address)}</div>` : ''}
-      ${c.websiteUrl ? `<a class="modal-restaurant-btn" href="${esc(c.websiteUrl)}" target="_blank" rel="noopener">${t('modal.visit')} ↗</a>` : ''}
+      ${safeUrl(c.websiteUrl) ? `<a class="modal-restaurant-btn" href="${esc(safeUrl(c.websiteUrl))}" target="_blank" rel="noopener">${t('modal.visit')} ↗</a>` : ''}
 
       <div class="modal-score-row">
         <div class="modal-score-big ${scoreClass(c.rating)}">${c.rating.toFixed(1)}</div>
@@ -974,8 +974,8 @@ function openModal(id) {
         <div class="modal-meta-item">
           <div class="modal-meta-label">${t('modal.restaurant')}</div>
           <div class="modal-meta-value">
-            ${c.websiteUrl
-              ? `<a href="${esc(c.websiteUrl)}" target="_blank" rel="noopener">${esc(c.venue ?? c.name)} ↗</a>`
+            ${safeUrl(c.websiteUrl)
+              ? `<a href="${esc(safeUrl(c.websiteUrl))}" target="_blank" rel="noopener">${esc(c.venue ?? c.name)} ↗</a>`
               : esc(c.venue ?? c.name)}
           </div>
         </div>
@@ -1050,6 +1050,9 @@ function showToast(msg) {
 // ── Helpers ──────────────────────────────────────────────────
 
 function el(id)   { return document.getElementById(id); }
+// Restaurant links come from Firestore: only plain http(s) URLs become links
+// (a javascript: URL survives HTML escaping and would run on click).
+function safeUrl(u) { return /^https?:\/\/[^\s]+$/i.test(String(u ?? '')) ? u : ''; }
 function esc(s)   { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 
