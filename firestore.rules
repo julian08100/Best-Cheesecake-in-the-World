@@ -5,6 +5,12 @@ service cloud.firestore {
     function isAdmin() {
       return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
+    // Assessors sign in with Apple (iOS) or Google (Android). Anonymous sessions can be minted by
+    // anyone holding the public API key, so they get no access unless the uid is an admin.
+    function isAssessor() {
+      return isSignedIn()
+          && (request.auth.token.firebase.sign_in_provider != 'anonymous' || isAdmin());
+    }
 
     // Published rankings — read by the website and the app without
     // signing in; only admins can publish or edit.
@@ -23,18 +29,24 @@ service cloud.firestore {
     // Assessor submissions from the iOS and Android apps.
     match /assessments/{id} {
       // Every assessor sees the pending queue.
-      allow read: if isSignedIn();
+      allow read: if isAssessor();
 
-      // Submit only under your own uid; only admins may submit an already-approved assessment
-      // (the admin fast path publishes immediately).
-      allow create: if isSignedIn()
+      // Submit only under your own uid, with the exact shape the apps write, no votes and no
+      // status other than pending; only admins may submit an already-approved assessment
+      // carrying their own approval (the admin fast path publishes immediately).
+      allow create: if isAssessor()
+                    && validAssessment(request.resource.data, id)
                     && request.resource.data.submittedBy == request.auth.uid
-                    && (request.resource.data.status == 'pending' || isAdmin());
+                    && request.resource.data.rejections.size() == 0
+                    && ((request.resource.data.status == 'pending' && request.resource.data.approvals.size() == 0)
+                        || (isAdmin()
+                            && request.resource.data.status in ['pending', 'approved']
+                            && (request.resource.data.approvals.size() == 0 || request.resource.data.approvals == [request.auth.uid])));
 
       // Admins manage everything (approve/status/publish). Other assessors may only add their
       // own uid to approvals or rejections (the arrayUnion vote), nothing else.
       allow update: if isAdmin() || (
-                      isSignedIn()
+                      isAssessor()
                       && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approvals', 'rejections'])
                       && addsOnlyCaller(resource.data.get('approvals', []), request.resource.data.get('approvals', []))
                       && addsOnlyCaller(resource.data.get('rejections', []), request.resource.data.get('rejections', []))
@@ -46,9 +58,45 @@ service cloud.firestore {
 
     // A vote list may only grow by the caller's own uid; existing votes stay.
     function addsOnlyCaller(before, after) {
-      return after.toSet().hasAll(before.toSet())
+      return after is list
+          && after.toSet().hasAll(before.toSet())
           && after.toSet().difference(before.toSet()).hasOnly([request.auth.uid]);
     }
+
+    // The fields the iOS (JSONEncoder) and Android (toMap) clients write. Limits are generous
+    // multiples of the client-side caps (100/200/1000 characters, photo ≤ 650 KB JPEG).
+    function validAssessment(d, docId) {
+      return d.keys().hasOnly([
+               'id', 'venueName', 'city', 'country', 'rating', 'note', 'description',
+               'note_nl', 'description_nl', 'note_de', 'description_de', 'note_es', 'description_es',
+               'note_fr', 'description_fr', 'note_cs', 'description_cs', 'note_nb', 'description_nb',
+               'photoFileName', 'photoBase64', 'websiteUrl', 'latitude', 'longitude',
+               'submittedBy', 'submittedByName', 'submittedAt', 'status', 'approvals', 'rejections'])
+          && d.keys().hasAll(['id', 'venueName', 'city', 'country', 'rating', 'note', 'description',
+               'submittedBy', 'submittedByName', 'submittedAt', 'status', 'approvals', 'rejections'])
+          && d.id == docId
+          && text(d.venueName, 300) && d.venueName.size() > 0
+          && text(d.city, 300) && text(d.country, 300)
+          && d.rating is number && d.rating >= 0 && d.rating <= 10
+          && text(d.note, 600) && text(d.description, 3000)
+          && optText(d, 'note_nl', 600) && optText(d, 'description_nl', 3000)
+          && optText(d, 'note_de', 600) && optText(d, 'description_de', 3000)
+          && optText(d, 'note_es', 600) && optText(d, 'description_es', 3000)
+          && optText(d, 'note_fr', 600) && optText(d, 'description_fr', 3000)
+          && optText(d, 'note_cs', 600) && optText(d, 'description_cs', 3000)
+          && optText(d, 'note_nb', 600) && optText(d, 'description_nb', 3000)
+          && (!('photoFileName' in d) || (d.photoFileName is string && d.photoFileName.matches('^[A-Za-z0-9._-]{1,100}$')))
+          && (!('photoBase64' in d) || (d.photoBase64 is string && d.photoBase64.size() <= 900000))
+          && (!('websiteUrl' in d) || (d.websiteUrl is string && d.websiteUrl.size() <= 2048
+                                       && d.websiteUrl.lower().matches('^https?://[^\\s]+$')))
+          && (!('latitude' in d) || (d.latitude is number && d.latitude >= -90 && d.latitude <= 90))
+          && (!('longitude' in d) || (d.longitude is number && d.longitude >= -180 && d.longitude <= 180))
+          && text(d.submittedByName, 150)
+          && d.submittedAt is timestamp && d.submittedAt < request.time + duration.value(1, 'd')
+          && d.approvals is list && d.rejections is list;
+    }
+    function text(v, max) { return v is string && v.size() <= max; }
+    function optText(d, key, max) { return !(key in d) || text(d[key], max); }
 
     // Website form inboxes — written by Cloud Functions (Admin SDK
     // bypasses rules), readable by admins in the app.
@@ -57,4 +105,3 @@ service cloud.firestore {
     match /cheesecake_submissions/{id} { allow read, write: if isAdmin(); }
   }
 }
-
