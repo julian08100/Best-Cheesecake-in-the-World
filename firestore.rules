@@ -7,9 +7,13 @@ service cloud.firestore {
     }
     // Assessors sign in with Apple (iOS) or Google (Android). Anonymous sessions can be minted by
     // anyone holding the public API key, so they get no access unless the uid is an admin.
+    // Email/password is enabled only for the single Google Play review account (uid below); anyone
+    // could sign up by email with the public API key, so other email accounts get no access.
     function isAssessor() {
       return isSignedIn()
-          && (request.auth.token.firebase.sign_in_provider != 'anonymous' || isAdmin());
+          && (request.auth.token.firebase.sign_in_provider in ['google.com', 'apple.com']
+              || request.auth.uid == 'gph9I7TGmCPVO9nGRFAvgodTTLo1'
+              || isAdmin());
     }
 
     // Published rankings — read by the website and the app without
