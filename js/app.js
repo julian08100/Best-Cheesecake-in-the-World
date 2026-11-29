@@ -7,7 +7,7 @@
    The local JSON file is kept as a fallback for offline/legacy use. */
 const FIRESTORE_API =
   'https://firestore.googleapis.com/v1/projects/cheesecake-d2a31/databases/(default)/documents/cheesecakes'
-  + '?pageSize=300&key=AIzaSyDGVK9dexd_ZN2AYUE8KHrm3Jg0nXNhZYQ';
+  + '?pageSize=300&key=AIzaSyBZyHKov3MT-By8kQp6ggKvwfuv9AeHLgM'; // browser key, restricted to this site's referrers
 const FALLBACK_URL = 'api/cheesecakes.json';
 
 let allCheesecakes = [];
@@ -641,9 +641,9 @@ async function init() {
     }
   }
 
-  allCheesecakes = allCheesecakes.map(c => ({
+  allCheesecakes = allCheesecakes.map(normalizeCheesecake).filter(Boolean).map(c => ({
     ...c,
-    communityVotes: communityVotes[c.id] ?? c.communityVotes ?? { approve: 0, disapprove: 0 }
+    communityVotes: voteCounts(communityVotes[c.id] ?? c.communityVotes)
   }));
 
   filteredCheesecakes = [...allCheesecakes];
@@ -772,7 +772,7 @@ function imgTag(c, cls = '') {
 }
 
 function votePills(c) {
-  const v = communityVotes[c.id] ?? c.communityVotes ?? { approve: 0, disapprove: 0 };
+  const v = voteCounts(communityVotes[c.id] ?? c.communityVotes);
   const total = v.approve + v.disapprove;
   if (total === 0) return '';
   return `<div class="podium-votes">
@@ -827,7 +827,7 @@ function renderCards(items) {
 
   grid.innerHTML = items.map(c => {
     const myVote = votes[c.id];
-    const v = communityVotes[c.id] ?? c.communityVotes ?? { approve: 0, disapprove: 0 };
+    const v = voteCounts(communityVotes[c.id] ?? c.communityVotes);
     return `<article class="cake-card" data-id="${c.id}" role="button" tabindex="0" aria-label="${esc(c.name)}">
       <div class="card-img-wrap">
         ${imgTag(c)}
@@ -889,7 +889,8 @@ function castVote(event, id, direction) {
   const prev = votes[id];
   if (prev === direction) return;
 
-  const v = communityVotes[id] ?? { approve: 0, disapprove: 0 };
+  id = Number(id);
+  const v = voteCounts(communityVotes[id]);
   if (prev === 'up')   v.approve    = Math.max(0, v.approve - 1);
   if (prev === 'down') v.disapprove = Math.max(0, v.disapprove - 1);
   if (direction === 'up')   v.approve++;
@@ -914,7 +915,7 @@ function openModal(id) {
   const c = allCheesecakes.find(x => x.id === id);
   if (!c) return;
 
-  const v = communityVotes[id] ?? c.communityVotes ?? { approve: 0, disapprove: 0 };
+  const v = voteCounts(communityVotes[id] ?? c.communityVotes);
   const myVote = votes[id];
   const modalSrc = imgSrc(c);
 
@@ -1052,6 +1053,31 @@ function showToast(msg) {
 function el(id)   { return document.getElementById(id); }
 // Restaurant links come from Firestore: only plain http(s) URLs become links
 // (a javascript: URL survives HTML escaping and would run on click).
+// Firestore documents are written by admin devices; treat every field as untrusted before it is
+// placed in HTML or inline handlers: numbers are coerced, free text is escaped once here
+// (countryFlag, tags) and image file names are limited to plain names.
+function normalizeCheesecake(c) {
+  if (!c || typeof c !== 'object') return null;
+  const id = Number(c.id);
+  if (!Number.isSafeInteger(id)) return null;
+  const num = (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
+  const lat = Number(c.coordinates?.lat), lng = Number(c.coordinates?.lng);
+  return {
+    ...c,
+    id,
+    rank: Math.trunc(num(c.rank)),
+    year: Math.trunc(num(c.year)),
+    rating: num(c.rating),
+    countryFlag: esc(c.countryFlag ?? ''),
+    tags: Array.isArray(c.tags) ? c.tags.map(tag => esc(tag)) : [],
+    imageFile: /^[A-Za-z0-9._-]{1,120}$/.test(String(c.imageFile ?? '')) && !String(c.imageFile).includes('..') ? c.imageFile : null,
+    coordinates: Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? { lat, lng } : null,
+  };
+}
+function voteCounts(v) {
+  const n = x => (Number.isSafeInteger(Number(x)) && Number(x) >= 0 ? Number(x) : 0);
+  return { approve: n(v?.approve), disapprove: n(v?.disapprove) };
+}
 function safeUrl(u) { return /^https?:\/\/[^\s]+$/i.test(String(u ?? '')) ? u : ''; }
 function esc(s)   { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
@@ -1067,7 +1093,7 @@ function renderMap() {
 
   const map = L.map('cheesecake-map', { zoomControl: true, scrollWheelZoom: false });
 
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     maxZoom: 18
   }).addTo(map);

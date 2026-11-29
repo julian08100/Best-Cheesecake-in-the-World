@@ -57,7 +57,7 @@
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
   import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, deleteUser } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-  import { getFirestore, collection, query, where, getDocs, deleteDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+  import { getFirestore, collection, query, where, getDocs, deleteDoc, doc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   const app = initializeApp({ apiKey: "AIzaSyBZyHKov3MT-By8kQp6ggKvwfuv9AeHLgM", authDomain: "cheesecake-d2a31.firebaseapp.com", projectId: "cheesecake-d2a31", appId: "1:1056115444554:web:c4a6f62443143626440fb3" });
   const auth = getAuth(app);
@@ -91,7 +91,13 @@
     status("Bezig met verwijderen…");
     try {
       const snap = await getDocs(query(collection(db, "assessments"), where("submittedBy", "==", user.uid)));
-      for (const d of snap.docs) await deleteDoc(d.ref);
+      for (const d of snap.docs) {
+        // The photo of a pending submission lives in assessment_photos/{same id} (since 29-11-2026).
+        await deleteDoc(doc(db, "assessment_photos", d.id)).catch(() => {});
+        await deleteDoc(d.ref);
+      }
+      // Abuse-prevention counter; the rules only allow removing it after its 24-hour window.
+      await deleteDoc(doc(db, "submitQuota", user.uid)).catch(() => {});
       await deleteUser(user);
       $("step-confirm").classList.add("hidden");
       status("Je account en gegevens zijn verwijderd.", "ok");

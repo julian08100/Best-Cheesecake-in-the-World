@@ -16,6 +16,16 @@ service cloud.firestore {
               || isAdmin());
     }
 
+    // App versions released before the 2026-11-29 security update (iOS 1.8 build 11, Android
+    // versionCode 10) write a submission as one document with the photo embedded and without
+    // the submission quota. Those writes are accepted until this date so people can update;
+    // after it, every non-admin submission needs the quota and the photo must be stored in
+    // assessment_photos.
+    function legacySubmitAllowed() { return request.time < timestamp.date(2026, 12, 15); }
+
+    // Client-generated document ids are UUIDs (iOS UUID().uuidString, Android UUID.randomUUID()).
+    function isUuid(v) { return v is string && v.matches('^[0-9A-Fa-f-]{36}$'); }
+
     // Published rankings — read by the website and the app without
     // signing in; only admins can publish or edit.
     match /cheesecakes/{id} {
@@ -32,43 +42,105 @@ service cloud.firestore {
 
     // Assessor submissions from the iOS and Android apps.
     match /assessments/{id} {
-      // Every assessor sees the pending queue.
-      allow read: if isAssessor();
+      // Admins see the review queue; everyone else only their own submissions
+      // (non-admin clients query `where submittedBy == uid`).
+      allow read: if isAdmin() || (isAssessor() && resource.data.submittedBy == request.auth.uid);
 
       // Submit only under your own uid, with the exact shape the apps write, no votes and no
       // status other than pending; only admins may submit an already-approved assessment
       // carrying their own approval (the admin fast path publishes immediately).
+      // Non-admins must update their submission quota in the same batch.
       allow create: if isAssessor()
+                    && isUuid(id)
                     && validAssessment(request.resource.data, id)
                     && request.resource.data.submittedBy == request.auth.uid
                     && request.resource.data.rejections.size() == 0
                     && ((request.resource.data.status == 'pending' && request.resource.data.approvals.size() == 0)
                         || (isAdmin()
                             && request.resource.data.status in ['pending', 'approved']
-                            && (request.resource.data.approvals.size() == 0 || request.resource.data.approvals == [request.auth.uid])));
+                            && (request.resource.data.approvals.size() == 0 || request.resource.data.approvals == [request.auth.uid])))
+                    && (isAdmin() || legacySubmitAllowed() || quotaUsedNow());
 
-      // Admins manage everything (approve/status/publish). Other assessors may only add their
-      // own uid to approvals or rejections (the arrayUnion vote), nothing else.
-      allow update: if isAdmin() || (
-                      isAssessor()
-                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approvals', 'rejections'])
-                      && addsOnlyCaller(resource.data.get('approvals', []), request.resource.data.get('approvals', []))
-                      && addsOnlyCaller(resource.data.get('rejections', []), request.resource.data.get('rejections', []))
-                    );
+      // Only admins review (approve / reject / set status). Publishing depends solely on an
+      // admin approval, so votes by other assessors had no effect and are no longer accepted.
+      // A vote list grows by at most the caller's own uid and stays bounded.
+      allow update: if isAdmin()
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approvals', 'rejections', 'status'])
+                    && request.resource.data.status in ['pending', 'approved', 'rejected']
+                    && addsAtMostCaller(resource.data.get('approvals', []), request.resource.data.get('approvals', []))
+                    && addsAtMostCaller(resource.data.get('rejections', []), request.resource.data.get('rejections', []));
 
       // Admins (reject/publish) and the submitter (delete account) may remove it.
       allow delete: if isAdmin() || (isSignedIn() && resource.data.submittedBy == request.auth.uid);
     }
 
-    // A vote list may only grow by the caller's own uid; existing votes stay.
-    function addsOnlyCaller(before, after) {
-      return after is list
-          && after.toSet().hasAll(before.toSet())
-          && after.toSet().difference(before.toSet()).hasOnly([request.auth.uid]);
+    // Submission photos, kept out of the assessment document so the review queue listener does
+    // not download every photo; fetched on demand by admins and the submitter. Created only in
+    // the same batch as its (new) assessment, by that assessment's submitter.
+    match /assessment_photos/{id} {
+      allow get: if isAdmin() || (isSignedIn() && resource.data.submittedBy == request.auth.uid);
+      allow list: if false;
+      allow create: if isAssessor()
+                    && isUuid(id)
+                    && request.resource.data.keys().hasOnly(['photoBase64', 'submittedBy'])
+                    && request.resource.data.keys().hasAll(['photoBase64', 'submittedBy'])
+                    && request.resource.data.submittedBy == request.auth.uid
+                    && request.resource.data.photoBase64 is string
+                    && request.resource.data.photoBase64.size() > 0
+                    && request.resource.data.photoBase64.size() <= 900000
+                    && !exists(/databases/$(database)/documents/assessments/$(id))
+                    && getAfter(/databases/$(database)/documents/assessments/$(id)).data.submittedBy == request.auth.uid;
+      allow update: if false;
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.submittedBy == request.auth.uid);
+    }
+
+    // Per-user submission quota: at most 10 submissions per 24 hours and one per 30 seconds.
+    // Written in the same batch as the submission; lastSubmitAt must be the server time of
+    // that write. The owner may delete it (account deletion) only once its window is over,
+    // because deleting it earlier would reset the count.
+    match /submitQuota/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow list: if false;
+      allow delete: if isSignedIn() && request.auth.uid == uid
+                    && request.time > resource.data.windowStart + duration.value(1, 'd');
+      allow create: if isAssessor() && request.auth.uid == uid
+                    && quotaShape(request.resource.data)
+                    && request.resource.data.windowStart == request.time
+                    && request.resource.data.count == 1;
+      allow update: if isAssessor() && request.auth.uid == uid
+                    && quotaShape(request.resource.data)
+                    && request.time > resource.data.lastSubmitAt + duration.value(30, 's')
+                    && ((request.time > resource.data.windowStart + duration.value(1, 'd')
+                         && request.resource.data.windowStart == request.time
+                         && request.resource.data.count == 1)
+                        || (request.resource.data.windowStart == resource.data.windowStart
+                            && request.resource.data.count == resource.data.count + 1
+                            && request.resource.data.count <= 10));
+    }
+    function quotaShape(q) {
+      return q.keys().hasOnly(['windowStart', 'count', 'lastSubmitAt'])
+          && q.keys().hasAll(['windowStart', 'count', 'lastSubmitAt'])
+          && q.windowStart is timestamp && q.count is int
+          && q.lastSubmitAt == request.time;
+    }
+    function quotaUsedNow() {
+      return getAfter(/databases/$(database)/documents/submitQuota/$(request.auth.uid)).data.lastSubmitAt == request.time;
+    }
+
+    // A vote list may stay as it is, or grow by exactly the caller's own uid (not already in
+    // it); existing votes stay and the list never exceeds 50 entries.
+    function addsAtMostCaller(before, after) {
+      return after is list && after.size() <= 50
+          && (after == before
+              || (after.size() == before.size() + 1
+                  && !(request.auth.uid in before)
+                  && request.auth.uid in after
+                  && after.hasAll(before)));
     }
 
     // The fields the iOS (JSONEncoder) and Android (toMap) clients write. Limits are generous
     // multiples of the client-side caps (100/200/1000 characters, photo ≤ 650 KB JPEG).
+    // photoBase64 inside the assessment is the pre-2026-11-29 layout (see legacySubmitAllowed).
     function validAssessment(d, docId) {
       return d.keys().hasOnly([
                'id', 'venueName', 'city', 'country', 'rating', 'note', 'description',
@@ -89,8 +161,8 @@ service cloud.firestore {
           && optText(d, 'note_fr', 600) && optText(d, 'description_fr', 3000)
           && optText(d, 'note_cs', 600) && optText(d, 'description_cs', 3000)
           && optText(d, 'note_nb', 600) && optText(d, 'description_nb', 3000)
-          && (!('photoFileName' in d) || (d.photoFileName is string && d.photoFileName.matches('^[A-Za-z0-9._-]{1,100}$')))
-          && (!('photoBase64' in d) || (d.photoBase64 is string && d.photoBase64.size() <= 900000))
+          && (!('photoFileName' in d) || (d.photoFileName is string && d.photoFileName.matches('^[A-Za-z0-9-]{1,64}[.]jpg$')))
+          && (!('photoBase64' in d) || (legacySubmitAllowed() && d.photoBase64 is string && d.photoBase64.size() <= 900000))
           && (!('websiteUrl' in d) || (d.websiteUrl is string && d.websiteUrl.size() <= 2048
                                        && d.websiteUrl.lower().matches('^https?://[^\\s]+$')))
           && (!('latitude' in d) || (d.latitude is number && d.latitude >= -90 && d.latitude <= 90))
@@ -101,11 +173,5 @@ service cloud.firestore {
     }
     function text(v, max) { return v is string && v.size() <= max; }
     function optText(d, key, max) { return !(key in d) || text(d[key], max); }
-
-    // Website form inboxes — written by Cloud Functions (Admin SDK
-    // bypasses rules), readable by admins in the app.
-    match /contact_messages/{id} { allow read, write: if isAdmin(); }
-    match /assessment_requests/{id} { allow read, write: if isAdmin(); }
-    match /cheesecake_submissions/{id} { allow read, write: if isAdmin(); }
   }
 }
